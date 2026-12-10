@@ -1,0 +1,8 @@
+#!/bin/sh
+# Executable BWP v1 in-place install entry point.
+# Usage: bwp-install ARTIFACT PATCH [--max-* ...]
+# Works from any working directory; uses the repository next to this script.
+set -e
+BWP_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export PYTHONPATH="$BWP_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -B -m basis_window_patch install "$@"

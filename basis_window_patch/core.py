@@ -132,11 +132,14 @@ def read_window(file, start, size, limits, deadline):
 class ApplySession:
     """Single-threaded session. A sink receives one immutable verified window."""
 
-    def __init__(self, basis, receiver, limits=Limits(), *, deadline=None):
+    def __init__(self, basis, receiver, limits=Limits(), *, deadline=None,
+                 direct=False, basis_size=None, basis_digest=None):
         self.state = 'closed'
-        self.reset(basis, receiver, limits, deadline=deadline)
+        self.reset(basis, receiver, limits, deadline=deadline, direct=direct,
+                   basis_size=basis_size, basis_digest=basis_digest)
 
-    def reset(self, basis, receiver, limits=Limits(), *, deadline=None):
+    def reset(self, basis, receiver, limits=Limits(), *, deadline=None,
+              direct=False, basis_size=None, basis_digest=None):
         if self.state in ('active', 'busy'):
             raise PatchError('state')
         self.limits = limits
@@ -144,11 +147,23 @@ class ApplySession:
         self.offset = 0
         self.result = None
         self.receiver = receiver
-        self.snapshot = snapshot(basis, limits.basis, limits, self.deadline, 'basis_limit')
         self.parser = None
+        if direct:
+            # The caller supplies a stable, seekable basis view (and its
+            # precomputed size/SHA-256).  No private snapshot is taken, so
+            # callers doing in-place work keep private staging bounded.
+            if basis_size is None or basis_digest is None:
+                raise PatchError('state')
+            self.snapshot = None
+            self.basis = basis
+            self.basis_size = basis_size
+            self.basis_hash = basis_digest
+        else:
+            self.snapshot = snapshot(basis, limits.basis, limits, self.deadline, 'basis_limit')
         self.state = 'busy'
         try:
-            self.basis, self.basis_size, self.basis_hash = self.snapshot.__enter__()
+            if not direct:
+                self.basis, self.basis_size, self.basis_hash = self.snapshot.__enter__()
             self.parser = self._parse()
             self.need = next(self.parser)
         except OSError as error:

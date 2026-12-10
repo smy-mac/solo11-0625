@@ -1,0 +1,7 @@
+#!/bin/sh
+# Executable BWP v1 recovery entry point (runs in a fresh process).
+# Usage: bwp-recover ARTIFACT [--max-* ...]
+set -e
+BWP_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export PYTHONPATH="$BWP_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -B -m basis_window_patch recover "$@"

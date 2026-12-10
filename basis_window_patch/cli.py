@@ -13,6 +13,7 @@ import time
 
 from . import Limits, PatchError, apply, encode
 from .core import Deadline, copy, write
+from .install import install_artifact, recover_artifact
 
 PRIVATE_PREFIX = '.bwp-'
 
@@ -183,7 +184,30 @@ def private_open(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
 
 
-def main():
+def add_limit_arguments(parser):
+    for field in fields(Limits):
+        parser.add_argument('--max-' + field.name.replace('_', '-'),
+                            dest='limit_' + field.name, type=type(field.default),
+                            default=field.default)
+
+
+def limits_from_args(args):
+    try:
+        return Limits(**{field.name: getattr(args, 'limit_' + field.name)
+                         for field in fields(Limits)})
+    except ValueError as error:
+        raise PatchError('limits') from error
+
+
+def _resolve_named_or_positional(args, *names):
+    for name in names:
+        value = getattr(args, name, None)
+        if value:
+            return value
+    return None
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(prog='basis_window_patch')
     commands = parser.add_subparsers(dest='mode', required=True)
     for mode, source in (('encode', 'target'), ('apply', 'patch')):
@@ -191,18 +215,58 @@ def main():
         command.add_argument('--basis', required=True)
         command.add_argument('--' + source, dest='source', required=True)
         command.add_argument('--output', required=True)
-        for field in fields(Limits):
-            command.add_argument('--max-' + field.name.replace('_', '-'),
-                                 dest='limit_' + field.name, type=type(field.default), default=field.default)
-    args = vars(parser.parse_args())
+        add_limit_arguments(command)
+
+    install = commands.add_parser(
+        'install',
+        help='validate a same-length BWP v1 patch and update the artifact in place')
+    install.add_argument('artifact_pos', nargs='?', metavar='ARTIFACT')
+    install.add_argument('patch_pos', nargs='?', metavar='PATCH')
+    install.add_argument('--artifact', '--basis', '--path', '--output',
+                         dest='artifact',
+                         help='existing regular artifact (also the patch basis)')
+    install.add_argument('--patch', dest='patch', help='stable BWP v1 patch file')
+    add_limit_arguments(install)
+
+    recover = commands.add_parser(
+        'recover',
+        help='resolve an interrupted install to the complete old or new version')
+    recover.add_argument('artifact_pos', nargs='?', metavar='ARTIFACT')
+    recover.add_argument('--artifact', '--basis', '--path', '--output',
+                         dest='artifact', help='canonical artifact path')
+    add_limit_arguments(recover)
+
+    args = parser.parse_args(argv)
     try:
-        try:
-            limits = Limits(**{field.name: args['limit_' + field.name] for field in fields(Limits)})
-        except ValueError as error:
-            raise PatchError('limits') from error
-        result = run_file(args['mode'], args['basis'], args['source'], args['output'], limits)
-        print(json.dumps(asdict(result), allow_nan=False))
+        if args.mode in ('encode', 'apply'):
+            limits = limits_from_args(args)
+            result = run_file(args.mode, args.basis, args.source, args.output, limits)
+            print(json.dumps(asdict(result), allow_nan=False))
+            return 0
+        if args.mode == 'install':
+            artifact = _resolve_named_or_positional(args, 'artifact', 'artifact_pos')
+            patch = _resolve_named_or_positional(args, 'patch', 'patch_pos')
+            if not artifact or not patch:
+                raise PatchError('usage')
+            limits = limits_from_args(args)
+            deadline = Deadline(limits)
+            with hard_deadline(deadline):
+                result = install_artifact(artifact, patch, limits, deadline=deadline)
+        else:  # recover
+            artifact = _resolve_named_or_positional(args, 'artifact', 'artifact_pos')
+            if not artifact:
+                raise PatchError('usage')
+            limits = limits_from_args(args)
+            deadline = Deadline(limits)
+            with hard_deadline(deadline):
+                result = recover_artifact(artifact, limits, deadline=deadline)
+        print(json.dumps(result, allow_nan=False))
+        return 0
     except PatchError as error:
-        print(json.dumps({'error': error.category, 'offset': error.offset}), file=sys.stderr)
+        print(json.dumps({'error': error.category, 'offset': error.offset},
+                         allow_nan=False), file=sys.stderr)
         return 1
-    return 0
+    except OSError:
+        print(json.dumps({'error': 'io', 'offset': None}, allow_nan=False),
+              file=sys.stderr)
+        return 1

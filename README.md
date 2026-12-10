@@ -18,6 +18,60 @@ cat update.bwp | python3 -B -m basis_window_patch apply --basis old.bin --patch 
 
 编码写完后，从暂存走正式应用路径，比较重建结果与读取输入时记录的长度和摘要。应用写完后，重新读取暂存并核对长度和摘要。随后同步暂存文件、同一文件系统内原子替换、同步输出父目录。发布前失败或被强杀时，已有输出保持原样。替换后同步失败会返回 `commit_uncertain`。此时可读取当前文件核验长度与 SHA-256，补丁可通过正式 `apply` 验证完整性，再根据所需持久性重跑发布。崩溃持久性依赖文件系统对 `flock`、同文件系统原子重命名、文件与目录 `fsync` 的实现。
 
+## 原地安装与恢复（`install` / `recover`）
+
+工位在维护窗口内用标准 BWP v1 补丁直接更新现有普通制品。与 `apply` 的独立输出不同，`install` 对同一规范路径做**原地 `pwrite`**：不重命名、不替换 inode，因此成功后原路径、既有硬链接以及安装前已打开的描述符从头重读都得到同一新版字节，`st_dev`/`st_ino` 不变。
+
+```sh
+python3 -B -m basis_window_patch install --artifact artifacts/firmware.bin --patch updates/69731.bwp
+python3 -B -m basis_window_patch install artifacts/firmware.bin updates/69731.bwp   # 位置参数等价
+python3 -B -m basis_window_patch recover --artifact artifacts/firmware.bin
+bin/bwp-install artifacts/firmware.bin updates/69731.bwp   # 随仓库提供的可执行包装，任意 cwd 可用
+bin/bwp-recover artifacts/firmware.bin
+```
+
+`--artifact` 也接受 `--basis`/`--path` 别名；`install` 同样接受 `--max-*` 收紧既有页额。输入补丁必须是安装期间保持稳定的普通文件（不支持 stdin）。制品本身就是补丁基础：头中的基础长度与 SHA-256 必须与当前制品一致，且**重建总长度必须等于制品长度**，否则在修改任何制品字节前以 `length_mismatch` 拒绝（偏移定位到补丁内目标长度整数字节）。
+
+成功的标准输出为 JSON：`{"status":"installed","version":"new","size":...,"sha256":"<新版 SHA-256>","dev":...,"ino":...,"changed_windows":[...],"state_phase":"committed"}`。失败仍在标准错误输出 `{"error":<类别>,"offset":<零基补丁偏移或 null>}` 并返回 1；偏移语义与 [FORMAT.md](FORMAT.md) 的错误偏移规则一致。
+
+### 验收、暂存预算与提交边界
+
+安装分两趟解析同一补丁：第一趟用库存 `ApplySession` 完整验收至 EOF（每个窗 CRC、补丁摘要、目标摘要全部通过），并逐窗与当前制品比较得到实际变化的窗；**完整验收前不写制品字节**。随后按变化窗生成撤销日志，再做第二趟解析，把每个已校验的新窗 `pwrite` 到原偏移并回读核对，最后整文件 SHA-256 复核。
+
+每个制品的私有状态位于 `<制品父目录>/.bwp-state/<制品名>/`（与既有 `apply`/`encode` 的每路径锁同一目录、同一 `lock` 文件和同一把非阻塞 `flock`）：
+
+- `lock`：持久锁文件（逻辑长度 0），`install` 与 `recover` 互斥；活动操作未退出时，竞争调用立即返回 `{"error":"busy","offset":null}`（退出码 1），不触碰制品字节。
+- `state.json`：原子替换的小状态记录，阶段为 `accepted` → `committed`（安装）或 `resolved`（恢复）。
+- `journal`：撤销日志，每条记录为 `BWPJ1` + 序号/长度/CRC32 + 该变化窗的**旧字节**（每窗至多 64 KiB），记录先落盘并 `fsync` 后才覆盖对应制品窗。
+
+每个制品的安装与恢复合计私有普通文件逻辑长度峰值硬上限为 **1 MiB（1048576 字节）**，按状态目录内文件与子进程仍打开的状态/已删除文件的 `(dev,inode)` 并集计量；不含调用方补丁、原制品和外部日志。计划中的日志加上状态开销超过预算时，在写 `state.json`/日志和任何制品字节之前以 `staging_limit` 拒绝。所有读写缓冲按 `--max-block`（默认 64 KiB）分块，不随输入总长度增长；第二趟解析的基础视图对已记录旧窗从日志提供旧字节、其余窗读活制品，因此合法的跨窗基础选择（含任意合法嵌套、重叠回拷、不足一窗的末尾）仍按旧制品语义重建。
+
+**可观测的新版承诺边界**：所有新窗写入并回读、制品 `fsync`、整文件摘要与验收目标摘要一致之后，安装进程把 `state.json` 以原子 `rename` 替换为 `phase:"committed"` 并 `fsync` 状态目录——这一步是工位承诺新版的唯一边界。在此之前崩溃，状态为 `accepted` 且日志完整，`recover` 把所有日志窗幂等回写为旧版、核对旧摘要后记录 `resolved`/`version:"old"`；在该边界之后崩溃，`recover` 核对 `committed` 记录的新摘要并报告 `version:"new"`，不回滚。安装进程成功打印 JSON（退出 0）是对外确认；若在承诺边界之后、打印之前被强杀，恢复仍遵守该承诺。
+
+### 恢复入口（新进程、不依赖原补丁）
+
+```sh
+python3 -B -m basis_window_patch recover --artifact artifacts/firmware.bin
+```
+
+- 未完成完整验收的补丁被强杀：不会产生 `accepted` 计划或制品写入，制品保持旧版。
+- 已完整验收但安装未确认成功：恢复按上述日志回到**完整旧版**（本实现选择回退；规范允许旧/新任一）。第一次实际修改制品后强杀安装、以及恢复开始修正后再次强杀，都可再次运行 `recover` 继续（日志与 `accepted` 状态在回退完成前保留，回写幂等）。
+- 恢复成功输出明确版本：`{"status":"recovered","version":"old","noop":false,"sha256":"<旧版摘要>",...}`；已处于 `resolved`/`committed` 终态时输出 `{"status":"ok","version":"old"|"new","noop":true,...}`，再次恢复为无操作。工位据 `version` 与 `sha256` 选择绑定该版本的下一份补丁；下一次 `install` 的头基础校验也会独立确认绑定正确。
+- 已确认成功（`committed`）的安装永远保留新版：恢复只核对并清理残留日志。
+- 存在未解决的 `accepted` 状态时直接运行新的 `install` 会得到 `recovery_required`，应先运行 `recover`。
+- 恢复不打开调用方补丁；补丁文件被删除后仍可恢复。
+
+### 安装/恢复回归与固定负载验收
+
+```sh
+python3 -B -m unittest discover -s tests          # 含 tests/test_install.py：真实文件与子进程
+python3 -B tools/verify_install.py --report-dir /tmp/bwp-install-evidence
+```
+
+`tests/test_install.py` 用真实子进程验证：发布后原路径/硬链接/安装前 FD 的读取与 `dev`/`ino` 不变；各类拒绝（magic/version/basis/长度/截断/CRC/尾随/错误尾部摘要/非法命令/非普通补丁）及其零基偏移；成功安装后错误尾部摘要被拒、制品原样保留、随后合法版本安装；安装与恢复双向 `busy` 竞争；首次写后杀安装、恢复中再杀后的两次中断恢复；承诺边界后杀进程恢复为新版；删除补丁后恢复；1 MiB 预算拒绝；恢复后下一次合法安装；可执行包装。
+
+`tools/verify_install.py` 按工位固定来件复现：`random.Random(69731)` 与 `random.Random(69732)` 各先取 2 MiB 基础，再从同一实例依次取四份 65536 字节替换零基窗 1、7、16、29，用现有 `encode` 生成补丁；在独立目录中先预热一轮、再实测三轮，串行执行安装、错误尾部拒绝+合法续装、两次中断恢复和同制品竞争，并以 1 ms 采样加钩子点同步普查记录每次子进程的私有暂存峰值，最后输出一行 JSON（含 `measured_max_staging_peak_bytes` 与 234 项检查）。本仓库运行环境的 cgroup 即 `cpu.max=200000/100000`（2 CPU）、`memory.max=2147483648`（2048 MiB）、`pids.max=128`；实测最大峰值约 263 KB（预算的 25%）。
+
 ## Python 接口
 
 ```python
@@ -61,6 +115,9 @@ CLI 通过 `--max-*` 收紧相同上限，例如 `--max-command-bytes 65536`。`
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/bwp-evidence
+python3 -B tools/verify_install.py --report-dir /tmp/bwp-install-evidence
 ```
 
 基线先离线编译并运行全量测试，再执行固定种子的两个独立进程负载。最后一行 JSON 包含独立逐字节验收、实际吞吐、工作 PID 由控制器直接 `wait4` 取得的峰值 RSS，以及完整测试 stdout/stderr。指定 `--report-dir` 可额外保留报告、SHA-256 摘要和测试日志。实际运行平台、镜像和资源信息随报告记录。未知标识保留为 `unknown`，异机实测值只用于对应运行环境。
+
+`tools/verify_install.py` 是原地安装/恢复的固定种子验收与 1 MiB 私有暂存峰值测量（协议见上文“原地安装与恢复”）；`tests/test_install.py` 是随 `unittest discover` 一起离线运行的真实子进程回归。
