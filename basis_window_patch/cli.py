@@ -13,6 +13,8 @@ import time
 
 from . import Limits, PatchError, apply, encode
 from .core import Deadline, copy, write
+from .station import convert as station_convert
+from .station import station_limits
 
 PRIVATE_PREFIX = '.bwp-'
 
@@ -107,6 +109,16 @@ def build_stage(mode, basis, source, staged, limits, deadline):
         verified = apply(basis, staged, lambda _: None, limits, deadline=deadline)
         if verified != result:
             raise PatchError('verification')
+    elif mode == 'convert':
+        station = station_limits(limits.block, limits.seconds)
+        result = station_convert(basis, source, staged, limits,
+                                 deadline=deadline, station=station)
+        staged.seek(0)
+        basis.seek(0)
+        verified = apply(basis, staged, lambda _: None, station,
+                         deadline=deadline)
+        if verified != result:
+            raise PatchError('verification')
     else:
         def receive(data):
             write(staged, data, limits, deadline)
@@ -123,7 +135,7 @@ def build_stage(mode, basis, source, staged, limits, deadline):
 
 def run_file(mode, basis_path, source_path, output_path, limits=Limits(), *, stdin=None):
     """Run a complete CLI operation in the calling process (main thread)."""
-    if mode not in ('encode', 'apply'):
+    if mode not in ('encode', 'apply', 'convert'):
         raise ValueError('invalid mode')
     deadline = Deadline(limits)
     output = Path(output_path)
@@ -186,7 +198,8 @@ def private_open(path, flags):
 def main():
     parser = argparse.ArgumentParser(prog='basis_window_patch')
     commands = parser.add_subparsers(dest='mode', required=True)
-    for mode, source in (('encode', 'target'), ('apply', 'patch')):
+    sources = (('encode', 'target'), ('apply', 'patch'), ('convert', 'patch'))
+    for mode, source in sources:
         command = commands.add_parser(mode)
         command.add_argument('--basis', required=True)
         command.add_argument('--' + source, dest='source', required=True)

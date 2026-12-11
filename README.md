@@ -10,7 +10,11 @@
 python3 -B -m basis_window_patch encode --basis old.bin --target new.bin --output update.bwp
 python3 -B -m basis_window_patch apply --basis old.bin --patch update.bwp --output restored.bin
 cat update.bwp | python3 -B -m basis_window_patch apply --basis old.bin --patch - --output restored.bin
+python3 -B -m basis_window_patch convert --basis old.bin --patch update.bwp --output station.bwp
+cat update.bwp | python3 -B -m basis_window_patch convert --basis old.bin --patch - --output station.bwp
 ```
+
+`convert` 服务于冻结工位。来件先按默认规则完整验收（逐窗 CRC、尾摘要与真实 EOF 全部核验），已满足工位配置的来件逐字节直通，其余合法来件按工位配置重建。工位配置在默认限额之上收紧为组深度 0、每个目标窗最多 3 条命令、每个目标窗命令区最多 4096 字节。重建结果与默认配置应用原来件逐字节一致，基础文件保持不变；发布前会把待发布文件在工位限额下完整应用一次，确认能恢复完整结果。无法在工位限额内交付的合法来件返回 `station_limit`，畸形来件仍按 `apply` 的错误类别和零基字节偏移报告。
 
 基础必须是普通文件，`--target` 和 `--patch` 可用 `-` 从非寻址 stdin 分块读取。调用方在读取期间需保持输入稳定。基础会被分块复制到会话私有快照。编码时先暂存目标并记录总长度和 SHA-256，再逐窗编码。成功的标准输出为 JSON，包含 `size`、`sha256` 和 `windows`。失败返回非零，标准错误的 JSON 包含 `error` 与 `offset`，无对应补丁位置时 `offset` 为 `null`。
 
@@ -21,18 +25,24 @@ cat update.bwp | python3 -B -m basis_window_patch apply --basis old.bin --patch 
 ## Python 接口
 
 ```python
-from basis_window_patch import ApplySession, Limits, apply, encode
+from basis_window_patch import ApplySession, Limits, apply, convert, encode
 
 with open('old.bin', 'rb') as basis, open('new.bin', 'rb') as target:
     with open('update.bwp', 'wb') as patch:
         metadata = encode(basis, target, patch)
+
+with open('old.bin', 'rb') as basis, open('update.bwp', 'rb') as incoming, \
+        open('station.bwp', 'wb') as released:
+    # Validates the incoming stream under default limits, then releases a
+    # depth-0, <=3 commands/window, <=4096 command-area bytes/window patch.
+    convert(basis, incoming, released)
 
 with open('old.bin', 'rb') as basis, open('update.bwp', 'rb') as patch:
     with open('restored.tmp', 'wb') as target:
         metadata = apply(basis, patch, target.write, Limits(block=8192))
 ```
 
-`encode` 接受两个二进制读取器和一个二进制写入器，写入器可以短写，需要返回写入字节数。`apply` 接受基础、补丁读取器和同步窗接收器。要自行驱动输入，构建 `ApplySession(basis, receiver, limits)`，每次收到字节后调用 `feed(data)`，确认输入 EOF 后调用 `finish()`。两种应用入口均在窗的结构、长度和 CRC32 校验通过后同步传递不可变的窗字节。接收器的执行时间形成背压，应用端没有窗口队列。只有 `finish` 验证完整尾标识且调用方已确认 EOF 时，整个流才算成功。库的读取器、写入器和接收器由调用方关闭，库写入器可能已收到部分结果，直接使用库时由调用方决定如何暂存及提交。
+`encode` 接受两个二进制读取器和一个二进制写入器，写入器可以短写，需要返回写入字节数。`apply` 接受基础、补丁读取器和同步窗接收器。要自行驱动输入，构建 `ApplySession(basis, receiver, limits)`，每次收到字节后调用 `feed(data)`，确认输入 EOF 后调用 `finish()`。两种应用入口均在窗的结构、长度和 CRC32 校验通过后同步传递不可变的窗字节。接收器的执行时间形成背压，应用端没有窗口队列。只有 `finish` 验证完整尾标识且调用方已确认 EOF 时，整个流才算成功。库的读取器、写入器和接收器由调用方关闭，库写入器可能已收到部分结果，直接使用库时由调用方决定如何暂存及提交。`convert` 同样接受基础读取器、来件读取器（可以是非寻址的标准输入）和二进制写入器，内部在临时文件中完成验收、重建与工位复验后才把发布字节写入目标写入器。
 
 `ApplySession` 可在 `finish`、失败或 `close` 释放基础快照后，以 `reset(basis, receiver, limits)` 显式开启新流。错误状态下调用 `feed`、`finish` 会返回 `state`。多个会话可交错运行。单个会话由一个调用方串行驱动，回调期间不重入，`feed` 返回前需保持传入缓冲稳定。接口错误使用 `PatchError.category` 与 `PatchError.offset`。
 
@@ -61,6 +71,9 @@ CLI 通过 `--max-*` 收紧相同上限，例如 `--max-command-bytes 65536`。`
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/bwp-evidence
+python3 -B tools/verify_station.py --report-dir /tmp/bwp-station-evidence
 ```
 
 基线先离线编译并运行全量测试，再执行固定种子的两个独立进程负载。最后一行 JSON 包含独立逐字节验收、实际吞吐、工作 PID 由控制器直接 `wait4` 取得的峰值 RSS，以及完整测试 stdout/stderr。指定 `--report-dir` 可额外保留报告、SHA-256 摘要和测试日志。实际运行平台、镜像和资源信息随报告记录。未知标识保留为 `unknown`，异机实测值只用于对应运行环境。
+
+工位回归 `verify_station.py` 在两个独立进程、各自全新目录中运行固定种子的三份来件（制品一的纯字面量来件、制品一的两层嵌套组来件、制品二的全字面量来件）。先预热一轮，再实测三轮；每个子进程通过 POSIX rlimit 限定 128 PID、2048 MiB 地址空间和 120 秒 CPU 时间，控制器以 `wait4` 直接取得峰值 RSS。报告直接统计发布件每个目标窗的实际命令数与命令区字节数，按所有实测窗的最大值判定是否落在 3 条命令、4096 字节以内，并确认每个窗都没有组；同时核验工位限额下的逐字节重建、安全拒绝和失败后重跑。
